@@ -82,8 +82,8 @@ little allowance is left. The probe then refines its figures to tenths from the
 endpoint `/usage` reads (`api.anthropic.com/api/oauth/usage`), using Claude
 Code's own login from `~/.claude/.credentials.json`. The endpoint is
 undocumented, so if the call fails or the login token has expired, the rings
-keep `/usage`'s whole numbers. A ring shows the tenths as a small `.x` beside
-the number, and only when they are not zero.
+keep `/usage`'s whole numbers. A ring shows the tenths as a small raised digit
+after the number, price-tag style, and only when they are not zero.
 
 ### Known limits
 
