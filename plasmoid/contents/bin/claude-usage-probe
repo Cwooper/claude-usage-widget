@@ -12,16 +12,17 @@ import re
 import subprocess
 import sys
 import time
+import urllib.request
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 CACHE = os.path.expanduser("~/.cache/claude-usage.json")
 
-# Where a Claude Code status line command can save the rate_limits it is handed.
-# Those percentages round down while /usage rounds to nearest, so at 99.6% they
-# still say 99 where /usage already reports the limit as hit.
-STATUSLINE_LIMITS = os.path.expanduser("~/.cache/claude-rate-limits.json")
-STATUSLINE_WINDOWS = {"five_hour": "session", "seven_day": "week"}
+# /usage rounds each percentage up, so it reports a limit as hit at 99.1%. The
+# endpoint it reads also carries tenths; it is undocumented, so /usage stays the
+# source of record and this only refines the figures it printed.
+USAGE_ENDPOINT = "https://api.anthropic.com/api/oauth/usage"
+CREDENTIALS = os.path.expanduser("~/.claude/.credentials.json")
 
 # Pinned to a major: an unpinned @latest re-resolves against the npm registry on
 # every poll, and a schema change would empty the bar rather than raise.
@@ -169,27 +170,55 @@ def unexpired(gauges, now):
             if g.get("inactive") or (g.get("resetsAt") and g["resetsAt"] > now)]
 
 
-def apply_statusline_limits(gauges, limits):
-    """Swap in the status line's rounded-down percentage where it is current.
+def read_precise():
+    """The usage endpoint's `limits` list, fetched with Claude Code's own login."""
+    with open(CREDENTIALS) as fh:
+        oauth = json.load(fh)["claudeAiOauth"]
+    # Claude Code refreshes the token when it next runs; until then /usage's
+    # rounded figures stand.
+    if oauth.get("expiresAt", 0) / 1000 < time.time():
+        raise RuntimeError("login token expired")
+    req = urllib.request.Request(USAGE_ENDPOINT, headers={
+        "Authorization": "Bearer " + oauth["accessToken"],
+        "anthropic-beta": "oauth-2025-04-20",
+        "User-Agent": "claude-usage-widget",
+    })
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.load(resp).get("limits") or []
 
-    The file is only written while Claude Code runs, so it can lag behind usage
-    from elsewhere (claude.ai, another machine). It is taken only for the same
-    window and only where it is what /usage's figure rounded from: equal, or one
-    below.
+
+def limit_key(limit):
+    """Gauge key for one endpoint limit, matching gauge_key's for /usage."""
+    kind = limit.get("kind")
+    if kind == "session":
+        return "session"
+    if kind == "weekly_all":
+        return "week"
+    if kind == "weekly_scoped":
+        model = ((limit.get("scope") or {}).get("model") or {}).get("display_name")
+        return model.strip().lower() if model else None
+    return None
+
+
+def apply_precise(gauges, limits):
+    """Replace each gauge's whole percentage with the endpoint's tenths.
+
+    Matched on reset time as well as key, so a window that rolled over between
+    the two reads keeps /usage's figure.
     """
     by_key = {g["key"]: g for g in gauges}
-    for name, key in STATUSLINE_WINDOWS.items():
-        window = limits.get(name) if isinstance(limits, dict) else None
-        gauge = by_key.get(key)
-        if not isinstance(window, dict) or not gauge or gauge.get("resetsAt") is None:
+    for limit in limits:
+        gauge = by_key.get(limit_key(limit))
+        precise = limit.get("percent_precise")
+        if not gauge or gauge.get("resetsAt") is None or not isinstance(precise, (int, float)):
             continue
-        pct, resets = window.get("used_percentage"), window.get("resets_at")
-        if not isinstance(pct, (int, float)) or not isinstance(resets, (int, float)):
+        try:
+            resets = datetime.fromisoformat(limit["resets_at"]).timestamp()
+        except (KeyError, TypeError, ValueError):
             continue
-        floored = int(pct)
         # /usage stamps resets to the minute.
-        if abs(resets - gauge["resetsAt"]) <= 90 and gauge["pct"] - floored in (0, 1):
-            gauge["pct"] = floored
+        if abs(resets - gauge["resetsAt"]) <= 90:
+            gauge["pct"] = precise
     return gauges
 
 
@@ -293,9 +322,12 @@ def main():
     result = {"ts": time.time(), "stale": False, "errors": []}
 
     try:
-        result["gauges"] = apply_statusline_limits(
-            read_gauges(), load_json(STATUSLINE_LIMITS))
+        result["gauges"] = read_gauges()
         fresh_gauges = result["gauges"]
+        try:
+            apply_precise(result["gauges"], read_precise())
+        except Exception as exc:
+            result["errors"].append("precise: %s" % exc)
     except Exception as exc:
         result["gauges"] = unexpired(cached.get("gauges", []), result["ts"])
         # Cached reset times may be days stale, which would scope the model mix

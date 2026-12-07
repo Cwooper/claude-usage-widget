@@ -323,54 +323,62 @@ class WindowStartTest(unittest.TestCase):
         self.assertEqual(probe.window_start(gauges, now), date(2026, 8, 10))
 
 
-class StatuslineLimitsTest(unittest.TestCase):
+class PreciseTest(unittest.TestCase):
     NOW = datetime(2026, 8, 16, 23, 55, tzinfo=REYKJAVIK)
 
     def gauges(self, text=USAGE_SAMPLE):
         return probe.parse_usage(text, self.NOW)
 
-    def limits(self, gauges, session, week, offset=0):
-        resets = {g["key"]: g["resetsAt"] for g in gauges}
+    @staticmethod
+    def limit(kind, precise, resets_at, model=None):
         return {
-            "five_hour": {"used_percentage": session, "resets_at": resets["session"] + offset},
-            "seven_day": {"used_percentage": week, "resets_at": resets["week"] + offset},
+            "kind": kind,
+            "percent_precise": precise,
+            "resets_at": datetime.fromtimestamp(resets_at, ZoneInfo("UTC")).isoformat(),
+            "scope": {"model": {"id": None, "display_name": model}} if model else None,
         }
+
+    def limits(self, gauges, session, week, fable, offset=0):
+        resets = {g["key"]: g["resetsAt"] + offset for g in gauges}
+        return [
+            self.limit("session", session, resets["session"]),
+            self.limit("weekly_all", week, resets["week"]),
+            self.limit("weekly_scoped", fable, resets["fable"], model="Fable"),
+        ]
 
     def pcts(self, gauges):
         return {g["key"]: g["pct"] for g in gauges}
 
-    def test_takes_the_value_usage_rounded_up_from(self):
+    def test_refines_every_gauge_to_tenths(self):
         gauges = self.gauges()
-        probe.apply_statusline_limits(gauges, self.limits(gauges, 62, 78.9))
-        self.assertEqual(self.pcts(gauges), {"session": 62, "week": 78, "fable": 72})
+        probe.apply_precise(gauges, self.limits(gauges, 62.4, 78.1, 71.5))
+        self.assertEqual(self.pcts(gauges), {"session": 62.4, "week": 78.1, "fable": 71.5})
 
-    def test_matches_a_reset_stamped_to_the_minute(self):
+    def test_matches_a_reset_usage_stamped_to_the_minute(self):
         gauges = self.gauges()
-        probe.apply_statusline_limits(gauges, self.limits(gauges, 62, 78, offset=37))
-        self.assertEqual(self.pcts(gauges)["week"], 78)
+        probe.apply_precise(gauges, self.limits(gauges, 62.4, 78.1, 71.5, offset=37))
+        self.assertEqual(self.pcts(gauges)["week"], 78.1)
 
-    def test_ignores_a_reading_from_an_earlier_window(self):
+    def test_keeps_usage_figures_for_a_window_that_rolled_over(self):
         gauges = self.gauges()
-        probe.apply_statusline_limits(gauges, self.limits(gauges, 62, 78, offset=-86400))
-        self.assertEqual(self.pcts(gauges), {"session": 63, "week": 79, "fable": 72})
-
-    def test_ignores_a_reading_usage_has_moved_past(self):
-        # Spent elsewhere since Claude Code last ran here.
-        gauges = self.gauges()
-        probe.apply_statusline_limits(gauges, self.limits(gauges, 40, 70))
+        probe.apply_precise(gauges, self.limits(gauges, 0.2, 0.1, 0.1, offset=7 * 86400))
         self.assertEqual(self.pcts(gauges), {"session": 63, "week": 79, "fable": 72})
 
     def test_leaves_an_inactive_session_idle(self):
         gauges = self.gauges(weekly_only())
-        limits = {"five_hour": {"used_percentage": 5, "resets_at": self.NOW.timestamp()}}
-        probe.apply_statusline_limits(gauges, limits)
+        probe.apply_precise(gauges, [self.limit("session", 5.0, self.NOW.timestamp())])
         self.assertEqual(self.pcts(gauges)["session"], 0)
 
-    def test_ignores_malformed_files(self):
-        for limits in ({}, [], {"seven_day": None}, {"seven_day": {"used_percentage": "99"}}):
-            gauges = self.gauges()
-            probe.apply_statusline_limits(gauges, limits)
-            self.assertEqual(self.pcts(gauges)["week"], 79)
+    def test_skips_unknown_and_malformed_limits(self):
+        gauges = self.gauges()
+        week = gauges[1]["resetsAt"]
+        probe.apply_precise(gauges, [
+            self.limit("monthly", 1.0, week),
+            self.limit("weekly_scoped", 1.0, week),
+            self.limit("weekly_all", None, week),
+            {"kind": "weekly_all", "percent_precise": 1.0, "resets_at": "soon"},
+        ])
+        self.assertEqual(self.pcts(gauges), {"session": 63, "week": 79, "fable": 72})
 
 
 class FallbackTest(unittest.TestCase):

@@ -77,18 +77,13 @@ reading. Readings are cached to `~/.cache/claude-usage.json`; if a probe fails,
 the widget dims and keeps showing the last good values rather than going blank,
 minus any window that has since reset.
 
-`/usage` rounds to the nearest percent, so it reports 100% while a little
-allowance is left. If `~/.cache/claude-rate-limits.json` holds the
-`rate_limits` object Claude Code passes to a
-[status line command](https://code.claude.com/docs/en/statusline), the probe
-takes the session and weekly percentages from it instead, since those round
-down. It does so only when the file covers the same window and agrees with
-`/usage` to within that rounding, so a file left behind by an earlier session or
-outrun by usage elsewhere is ignored. A status line can save it with:
-
-```sh
-printf '%s' "$input" | jq -c '.rate_limits // empty' > ~/.cache/claude-rate-limits.json
-```
+`/usage` rounds each percentage up, so it reports a limit as hit while a
+little allowance is left. The probe then refines its figures to tenths from the
+endpoint `/usage` reads (`api.anthropic.com/api/oauth/usage`), using Claude
+Code's own login from `~/.claude/.credentials.json`. The endpoint is
+undocumented, so if the call fails or the login token has expired, the rings
+keep `/usage`'s whole numbers. A ring shows the tenths as a small `.x` beside
+the number, and only when they are not zero.
 
 ### Known limits
 
