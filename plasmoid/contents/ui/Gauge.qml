@@ -204,35 +204,35 @@ ColumnLayout {
             width: ring.size * 0.55
             spacing: -ring.size * 0.03
 
-            Row {
-                id: reading
+            PlasmaComponents.Label {
+                id: value
                 // Tenths first, so 99.96 reads 100 rather than 99 with a ".10".
                 readonly property int tenths: Math.round(root.pct * 10)
-                Layout.alignment: Qt.AlignHCenter
+                Layout.fillWidth: true
+                horizontalAlignment: Text.AlignHCenter
                 visible: !root.loading
+                text: Math.floor(tenths / 10)
+                color: root.valueColor
+                font.pixelSize: Math.max(9, ring.size * 0.33)
+                font.weight: Font.DemiBold
+
                 // Digits are tabular, so a narrow "1" ends well short of its
                 // advance; the tenths sit against the ink instead.
-                spacing: ink.tightBoundingRect.right - value.contentWidth + value.font.pixelSize * 0.04
-
                 TextMetrics {
                     id: ink
                     font: value.font
                     text: value.text
                 }
 
+                // Hangs off the number's lower right, so the whole number stays
+                // centered like its sibling rings'. Too small to read on the
+                // caption-less panel ring.
                 PlasmaComponents.Label {
-                    id: value
-                    text: Math.floor(reading.tenths / 10)
-                    color: root.valueColor
-                    font.pixelSize: Math.max(9, ring.size * 0.33)
-                    font.weight: Font.DemiBold
-                }
-
-                // Too small to read on the caption-less panel ring.
-                PlasmaComponents.Label {
-                    visible: reading.tenths % 10 !== 0 && root.captions
-                    y: value.baselineOffset - baselineOffset
-                    text: "." + reading.tenths % 10
+                    visible: value.tenths % 10 !== 0 && root.captions
+                    x: (value.width - value.contentWidth) / 2 + ink.tightBoundingRect.right
+                       + value.font.pixelSize * 0.04
+                    anchors.baseline: value.baseline
+                    text: "." + value.tenths % 10
                     color: root.valueColor
                     opacity: 0.8
                     font.pixelSize: value.font.pixelSize * 0.4
