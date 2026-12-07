@@ -323,6 +323,56 @@ class WindowStartTest(unittest.TestCase):
         self.assertEqual(probe.window_start(gauges, now), date(2026, 8, 10))
 
 
+class StatuslineLimitsTest(unittest.TestCase):
+    NOW = datetime(2026, 8, 16, 23, 55, tzinfo=REYKJAVIK)
+
+    def gauges(self, text=USAGE_SAMPLE):
+        return probe.parse_usage(text, self.NOW)
+
+    def limits(self, gauges, session, week, offset=0):
+        resets = {g["key"]: g["resetsAt"] for g in gauges}
+        return {
+            "five_hour": {"used_percentage": session, "resets_at": resets["session"] + offset},
+            "seven_day": {"used_percentage": week, "resets_at": resets["week"] + offset},
+        }
+
+    def pcts(self, gauges):
+        return {g["key"]: g["pct"] for g in gauges}
+
+    def test_takes_the_value_usage_rounded_up_from(self):
+        gauges = self.gauges()
+        probe.apply_statusline_limits(gauges, self.limits(gauges, 62, 78.9))
+        self.assertEqual(self.pcts(gauges), {"session": 62, "week": 78, "fable": 72})
+
+    def test_matches_a_reset_stamped_to_the_minute(self):
+        gauges = self.gauges()
+        probe.apply_statusline_limits(gauges, self.limits(gauges, 62, 78, offset=37))
+        self.assertEqual(self.pcts(gauges)["week"], 78)
+
+    def test_ignores_a_reading_from_an_earlier_window(self):
+        gauges = self.gauges()
+        probe.apply_statusline_limits(gauges, self.limits(gauges, 62, 78, offset=-86400))
+        self.assertEqual(self.pcts(gauges), {"session": 63, "week": 79, "fable": 72})
+
+    def test_ignores_a_reading_usage_has_moved_past(self):
+        # Spent elsewhere since Claude Code last ran here.
+        gauges = self.gauges()
+        probe.apply_statusline_limits(gauges, self.limits(gauges, 40, 70))
+        self.assertEqual(self.pcts(gauges), {"session": 63, "week": 79, "fable": 72})
+
+    def test_leaves_an_inactive_session_idle(self):
+        gauges = self.gauges(weekly_only())
+        limits = {"five_hour": {"used_percentage": 5, "resets_at": self.NOW.timestamp()}}
+        probe.apply_statusline_limits(gauges, limits)
+        self.assertEqual(self.pcts(gauges)["session"], 0)
+
+    def test_ignores_malformed_files(self):
+        for limits in ({}, [], {"seven_day": None}, {"seven_day": {"used_percentage": "99"}}):
+            gauges = self.gauges()
+            probe.apply_statusline_limits(gauges, limits)
+            self.assertEqual(self.pcts(gauges)["week"], 79)
+
+
 class FallbackTest(unittest.TestCase):
     """main()'s degraded path, which the cache file is the only record of."""
 

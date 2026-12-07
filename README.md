@@ -77,6 +77,19 @@ reading. Readings are cached to `~/.cache/claude-usage.json`; if a probe fails,
 the widget dims and keeps showing the last good values rather than going blank,
 minus any window that has since reset.
 
+`/usage` rounds to the nearest percent, so it reports 100% while a little
+allowance is left. If `~/.cache/claude-rate-limits.json` holds the
+`rate_limits` object Claude Code passes to a
+[status line command](https://code.claude.com/docs/en/statusline), the probe
+takes the session and weekly percentages from it instead, since those round
+down. It does so only when the file covers the same window and agrees with
+`/usage` to within that rounding, so a file left behind by an earlier session or
+outrun by usage elsewhere is ignored. A status line can save it with:
+
+```sh
+printf '%s' "$input" | jq -c '.rate_limits // empty' > ~/.cache/claude-rate-limits.json
+```
+
 ### Known limits
 
 - `ccusage daily` buckets by day, so the window's opening day is counted whole

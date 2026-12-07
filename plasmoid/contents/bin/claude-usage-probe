@@ -17,6 +17,12 @@ from zoneinfo import ZoneInfo
 
 CACHE = os.path.expanduser("~/.cache/claude-usage.json")
 
+# Where a Claude Code status line command can save the rate_limits it is handed.
+# Those percentages round down while /usage rounds to nearest, so at 99.6% they
+# still say 99 where /usage already reports the limit as hit.
+STATUSLINE_LIMITS = os.path.expanduser("~/.cache/claude-rate-limits.json")
+STATUSLINE_WINDOWS = {"five_hour": "session", "seven_day": "week"}
+
 # Pinned to a major: an unpinned @latest re-resolves against the npm registry on
 # every poll, and a schema change would empty the bar rather than raise.
 CCUSAGE = "ccusage@^20"
@@ -163,6 +169,30 @@ def unexpired(gauges, now):
             if g.get("inactive") or (g.get("resetsAt") and g["resetsAt"] > now)]
 
 
+def apply_statusline_limits(gauges, limits):
+    """Swap in the status line's rounded-down percentage where it is current.
+
+    The file is only written while Claude Code runs, so it can lag behind usage
+    from elsewhere (claude.ai, another machine). It is taken only for the same
+    window and only where it is what /usage's figure rounded from: equal, or one
+    below.
+    """
+    by_key = {g["key"]: g for g in gauges}
+    for name, key in STATUSLINE_WINDOWS.items():
+        window = limits.get(name) if isinstance(limits, dict) else None
+        gauge = by_key.get(key)
+        if not isinstance(window, dict) or not gauge or gauge.get("resetsAt") is None:
+            continue
+        pct, resets = window.get("used_percentage"), window.get("resets_at")
+        if not isinstance(pct, (int, float)) or not isinstance(resets, (int, float)):
+            continue
+        floored = int(pct)
+        # /usage stamps resets to the minute.
+        if abs(resets - gauge["resetsAt"]) <= 90 and gauge["pct"] - floored in (0, 1):
+            gauge["pct"] = floored
+    return gauges
+
+
 def read_gauges():
     return parse_usage(run(["claude", "-p", "/usage"], timeout=90))
 
@@ -239,9 +269,9 @@ def window_start(gauges, now=None):
     return (now - timedelta(seconds=WINDOW_SECONDS["week"])).date()
 
 
-def load_cache():
+def load_json(path):
     try:
-        with open(CACHE) as fh:
+        with open(path) as fh:
             return json.load(fh)
     except Exception:
         return {}
@@ -259,11 +289,12 @@ def save_cache(payload):
 
 
 def main():
-    cached = load_cache()
+    cached = load_json(CACHE)
     result = {"ts": time.time(), "stale": False, "errors": []}
 
     try:
-        result["gauges"] = read_gauges()
+        result["gauges"] = apply_statusline_limits(
+            read_gauges(), load_json(STATUSLINE_LIMITS))
         fresh_gauges = result["gauges"]
     except Exception as exc:
         result["gauges"] = unexpired(cached.get("gauges", []), result["ts"])
