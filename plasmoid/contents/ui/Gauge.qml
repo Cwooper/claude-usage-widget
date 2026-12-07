@@ -224,19 +224,28 @@ ColumnLayout {
                     text: value.text
                 }
 
-                // Hangs off the number's lower right, so the whole number stays
-                // centered like its sibling rings'. Too small to read on the
-                // caption-less panel ring.
+                // Hangs off the number's upper right, price-tag style, so the
+                // whole number stays centered like its sibling rings'. Too
+                // small to read on the caption-less panel ring.
                 PlasmaComponents.Label {
+                    id: tenthsLabel
                     visible: value.tenths % 10 !== 0 && root.captions
                     x: (value.width - value.contentWidth) / 2 + ink.tightBoundingRect.right
-                       + value.font.pixelSize * 0.04
-                    anchors.baseline: value.baseline
-                    text: "." + value.tenths % 10
+                       + value.font.pixelSize * 0.05
+                    // Digit tops aligned, measured from the ink, not the ascent.
+                    y: value.baselineOffset + ink.tightBoundingRect.y
+                       - baselineOffset - tenthsInk.tightBoundingRect.y
+                    text: value.tenths % 10
                     color: root.valueColor
                     opacity: 0.8
-                    font.pixelSize: value.font.pixelSize * 0.4
+                    font.pixelSize: value.font.pixelSize * 0.36
                     font.weight: Font.DemiBold
+
+                    TextMetrics {
+                        id: tenthsInk
+                        font: tenthsLabel.font
+                        text: tenthsLabel.text
+                    }
                 }
             }
 
