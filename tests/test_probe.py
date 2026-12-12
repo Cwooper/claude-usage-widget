@@ -394,14 +394,15 @@ class SessionLimitTest(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def keys(self, usage, limits):
+    def keys(self, usage, limits, account="a"):
         """Gauge keys from one probe run; `limits` None fails the endpoint call."""
         def precise():
             if limits is None:
                 raise RuntimeError("HTTP Error 500")
             return limits
         gauges = lambda: probe.parse_usage(usage, self.NOW)
-        with unittest.mock.patch.multiple(probe, read_gauges=gauges, read_precise=precise), \
+        with unittest.mock.patch.multiple(probe, read_gauges=gauges, read_precise=precise,
+                                          login_account=lambda: account), \
                 contextlib.redirect_stdout(io.StringIO()) as buf:
             probe.main()
         return [g["key"] for g in json.loads(buf.getvalue())["gauges"]]
@@ -415,8 +416,10 @@ class SessionLimitTest(unittest.TestCase):
         self.assertEqual(self.keys(weekly_only(), self.weekly_limits()), ["week", "fable"])
 
     def test_idle_session_ring_between_sessions(self):
-        limits = self.weekly_limits() + [self.limit("session", 0.0, self.NOW.timestamp())]
-        self.assertEqual(self.keys(weekly_only(), limits), ["session", "week", "fable"])
+        # As the endpoint reports a 5-hour plan with no window open.
+        idle = {"kind": "session", "percent": 0, "resets_at": None, "is_active": False}
+        self.assertEqual(self.keys(weekly_only(), self.weekly_limits() + [idle]),
+                         ["session", "week", "fable"])
 
     def test_endpoint_failure_keeps_the_last_answer(self):
         self.keys(weekly_only(), self.weekly_limits())
@@ -427,6 +430,39 @@ class SessionLimitTest(unittest.TestCase):
 
     def test_a_session_usage_reports_wins_over_the_endpoint(self):
         self.assertEqual(self.keys(USAGE_SAMPLE, self.weekly_limits()), ["session", "week", "fable"])
+
+    def test_a_session_usage_reported_is_remembered(self):
+        self.keys(USAGE_SAMPLE, self.weekly_limits())
+        self.assertEqual(self.keys(weekly_only(), None), ["session", "week", "fable"])
+
+    def test_another_logins_answer_is_not_reused(self):
+        self.keys(weekly_only(), self.weekly_limits(), account="ultra")
+        self.assertEqual(self.keys(weekly_only(), None, account="max"),
+                         ["session", "week", "fable"])
+
+
+class ReadPreciseTest(unittest.TestCase):
+    def setUp(self):
+        creds = Path(tempfile.mkdtemp()) / "credentials.json"
+        creds.write_text(json.dumps({"claudeAiOauth": {
+            "accessToken": "t", "expiresAt": (time.time() + 3600) * 1000}}))
+        patch = unittest.mock.patch.object(probe, "CREDENTIALS", str(creds))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def read(self, body):
+        response = lambda req, timeout: io.BytesIO(json.dumps(body).encode())
+        with unittest.mock.patch.object(probe.urllib.request, "urlopen", response):
+            return probe.read_precise()
+
+    def test_rejects_a_response_without_the_weekly_limit(self):
+        for limits in (None, [], [{}], [{"kind": "session"}]):
+            with self.subTest(limits=limits), self.assertRaises(RuntimeError):
+                self.read({"limits": limits})
+
+    def test_returns_a_weekly_only_list(self):
+        limits = [{"kind": "weekly_all", "percent_precise": 1.0}]
+        self.assertEqual(self.read({"limits": limits}), limits)
 
 
 class FallbackTest(unittest.TestCase):
