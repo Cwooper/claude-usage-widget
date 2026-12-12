@@ -184,7 +184,12 @@ def read_precise():
         "User-Agent": "claude-usage-widget",
     })
     with urllib.request.urlopen(req, timeout=15) as resp:
-        return json.load(resp).get("limits") or []
+        limits = json.load(resp).get("limits")
+    # An empty list would read as a plan with no session window; see
+    # drop_absent_session.
+    if not limits:
+        raise RuntimeError("no limits in the endpoint's response")
+    return limits
 
 
 def limit_key(limit):
@@ -220,6 +225,18 @@ def apply_precise(gauges, limits):
         if abs(resets - gauge["resetsAt"]) <= 90:
             gauge["pct"] = precise
     return gauges
+
+
+def drop_absent_session(gauges, has_session):
+    """Remove the idle-session stand-in on a plan with no 5-hour window.
+
+    /usage omits the session line both between sessions and on a plan without
+    one (verified Ultra). The endpoint tells them apart: its limits list carries
+    each of the plan's limits whether or not that window is running.
+    """
+    if has_session:
+        return gauges
+    return [g for g in gauges if not (g["key"] == "session" and g.get("inactive"))]
 
 
 def read_gauges():
@@ -325,10 +342,15 @@ def main():
         result["gauges"] = read_gauges()
         fresh_gauges = result["gauges"]
         try:
-            apply_precise(result["gauges"], read_precise())
+            limits = read_precise()
+            apply_precise(result["gauges"], limits)
+            result["sessionLimit"] = any(limit_key(l) == "session" for l in limits)
         except Exception as exc:
             result["errors"].append("precise: %s" % exc)
+            result["sessionLimit"] = cached.get("sessionLimit", True)
+        result["gauges"] = drop_absent_session(result["gauges"], result["sessionLimit"])
     except Exception as exc:
+        result["sessionLimit"] = cached.get("sessionLimit", True)
         result["gauges"] = unexpired(cached.get("gauges", []), result["ts"])
         # Cached reset times may be days stale, which would scope the model mix
         # to a window that has since rolled over.

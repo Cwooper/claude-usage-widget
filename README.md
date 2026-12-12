@@ -19,7 +19,9 @@ limit early.
 
 Between sessions `/usage` reports no session window at all; the session ring
 then dims to 0 with `idle` where the countdown goes, and the weekly rings carry
-on undimmed.
+on undimmed. On a plan with no 5-hour window (a verified Ultra account), which
+the probe tells apart from an idle session by the usage endpoint below, the
+session ring is left out and the weekly rings take its place.
 
 A refresh button sits in the top right, dimmed while a probe is in flight.
 Until the first reading lands the rings show an indeterminate spinner.
@@ -27,7 +29,7 @@ Until the first reading lands the rings show an indeterminate spinner.
 ## Requirements
 
 - Plasma 6 (developed against 6.7)
-- `claude` on `PATH`, authenticated against a Pro/Max subscription — the limit
+- `claude` on `PATH`, authenticated against a Pro, Max, or Ultra subscription — the limit
   gauges come from `claude -p /usage`, which reports nothing on API-key auth
 - `npx` — the model bar shells out to [`ccusage`](https://github.com/ryoppippi/ccusage)
 

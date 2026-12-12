@@ -381,6 +381,54 @@ class PreciseTest(unittest.TestCase):
         self.assertEqual(self.pcts(gauges), {"session": 63, "week": 79, "fable": 72})
 
 
+class SessionLimitTest(unittest.TestCase):
+    """main() deciding whether the plan has a 5-hour window at all."""
+
+    NOW = PreciseTest.NOW
+    limit = staticmethod(PreciseTest.limit)
+
+    def setUp(self):
+        self.cache = Path(tempfile.mkdtemp()) / "claude-usage.json"
+        patch = unittest.mock.patch.multiple(
+            probe, CACHE=str(self.cache), read_models=lambda since: [])
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def keys(self, usage, limits):
+        """Gauge keys from one probe run; `limits` None fails the endpoint call."""
+        def precise():
+            if limits is None:
+                raise RuntimeError("HTTP Error 500")
+            return limits
+        gauges = lambda: probe.parse_usage(usage, self.NOW)
+        with unittest.mock.patch.multiple(probe, read_gauges=gauges, read_precise=precise), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            probe.main()
+        return [g["key"] for g in json.loads(buf.getvalue())["gauges"]]
+
+    def weekly_limits(self):
+        week = probe.parse_usage(weekly_only(), self.NOW)[1]["resetsAt"]
+        return [self.limit("weekly_all", 1.0, week),
+                self.limit("weekly_scoped", 1.0, week, model="Fable")]
+
+    def test_no_session_ring_on_a_plan_without_one(self):
+        self.assertEqual(self.keys(weekly_only(), self.weekly_limits()), ["week", "fable"])
+
+    def test_idle_session_ring_between_sessions(self):
+        limits = self.weekly_limits() + [self.limit("session", 0.0, self.NOW.timestamp())]
+        self.assertEqual(self.keys(weekly_only(), limits), ["session", "week", "fable"])
+
+    def test_endpoint_failure_keeps_the_last_answer(self):
+        self.keys(weekly_only(), self.weekly_limits())
+        self.assertEqual(self.keys(weekly_only(), None), ["week", "fable"])
+
+    def test_endpoint_failure_with_no_answer_yet_keeps_the_ring(self):
+        self.assertEqual(self.keys(weekly_only(), None), ["session", "week", "fable"])
+
+    def test_a_session_usage_reports_wins_over_the_endpoint(self):
+        self.assertEqual(self.keys(USAGE_SAMPLE, self.weekly_limits()), ["session", "week", "fable"])
+
+
 class FallbackTest(unittest.TestCase):
     """main()'s degraded path, which the cache file is the only record of."""
 
