@@ -19,7 +19,9 @@ limit early.
 
 Between sessions `/usage` reports no session window at all; the session ring
 then dims to 0 with `idle` where the countdown goes, and the weekly rings carry
-on undimmed.
+on undimmed. On a plan with no 5-hour window (a verified Ultra account), which
+the probe tells apart from an idle session by the usage endpoint below, the
+session ring is left out and the weekly rings take its place.
 
 A refresh button sits in the top right, dimmed while a probe is in flight.
 Until the first reading lands the rings show an indeterminate spinner.
@@ -27,7 +29,7 @@ Until the first reading lands the rings show an indeterminate spinner.
 ## Requirements
 
 - Plasma 6 (developed against 6.7)
-- `claude` on `PATH`, authenticated against a Pro/Max subscription — the limit
+- `claude` on `PATH`, authenticated against a Pro, Max, or Ultra subscription — the limit
   gauges come from `claude -p /usage`, which reports nothing on API-key auth
 - `npx` — the model bar shells out to [`ccusage`](https://github.com/ryoppippi/ccusage)
 
@@ -76,6 +78,14 @@ and re-renders the countdowns and pace ticks every 30 seconds from the last
 reading. Readings are cached to `~/.cache/claude-usage.json`; if a probe fails,
 the widget dims and keeps showing the last good values rather than going blank,
 minus any window that has since reset.
+
+`/usage` rounds each percentage up, so it reports a limit as hit while a
+little allowance is left. The probe then refines its figures to tenths from the
+endpoint `/usage` reads (`api.anthropic.com/api/oauth/usage`), using Claude
+Code's own login from `~/.claude/.credentials.json`. The endpoint is
+undocumented, so if the call fails or the login token has expired, the rings
+keep `/usage`'s whole numbers. A ring shows the tenths as a small raised digit
+after the number, price-tag style, and only when they are not zero.
 
 ### Known limits
 

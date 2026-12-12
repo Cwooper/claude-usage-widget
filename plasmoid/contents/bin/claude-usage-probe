@@ -12,10 +12,17 @@ import re
 import subprocess
 import sys
 import time
+import urllib.request
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 CACHE = os.path.expanduser("~/.cache/claude-usage.json")
+
+# /usage rounds each percentage up, so it reports a limit as hit at 99.1%. The
+# endpoint it reads also carries tenths; it is undocumented, so /usage stays the
+# source of record and this only refines the figures it printed.
+USAGE_ENDPOINT = "https://api.anthropic.com/api/oauth/usage"
+CREDENTIALS = os.path.expanduser("~/.claude/.credentials.json")
 
 # Pinned to a major: an unpinned @latest re-resolves against the npm registry on
 # every poll, and a schema change would empty the bar rather than raise.
@@ -163,6 +170,83 @@ def unexpired(gauges, now):
             if g.get("inactive") or (g.get("resetsAt") and g["resetsAt"] > now)]
 
 
+def read_precise():
+    """The usage endpoint's `limits` list, fetched with Claude Code's own login."""
+    with open(CREDENTIALS) as fh:
+        oauth = json.load(fh)["claudeAiOauth"]
+    # Claude Code refreshes the token when it next runs; until then /usage's
+    # rounded figures stand.
+    if oauth.get("expiresAt", 0) / 1000 < time.time():
+        raise RuntimeError("login token expired")
+    req = urllib.request.Request(USAGE_ENDPOINT, headers={
+        "Authorization": "Bearer " + oauth["accessToken"],
+        "anthropic-beta": "oauth-2025-04-20",
+        "User-Agent": "claude-usage-widget",
+    })
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        limits = json.load(resp).get("limits")
+    # Every plan has a weekly limit, so a response without one is a changed
+    # format, and its missing session entry must not read as a plan without one.
+    if not any(isinstance(l, dict) and limit_key(l) == "week" for l in limits or []):
+        raise RuntimeError("no weekly limit in the endpoint's response")
+    return limits
+
+
+def login_account():
+    try:
+        with open(CREDENTIALS) as fh:
+            return json.load(fh)["claudeAiOauth"].get("accountUuid")
+    except Exception:
+        return None
+
+
+def limit_key(limit):
+    """Gauge key for one endpoint limit, matching gauge_key's for /usage."""
+    kind = limit.get("kind")
+    if kind == "session":
+        return "session"
+    if kind == "weekly_all":
+        return "week"
+    if kind == "weekly_scoped":
+        model = ((limit.get("scope") or {}).get("model") or {}).get("display_name")
+        return model.strip().lower() if model else None
+    return None
+
+
+def apply_precise(gauges, limits):
+    """Replace each gauge's whole percentage with the endpoint's tenths.
+
+    Matched on reset time as well as key, so a window that rolled over between
+    the two reads keeps /usage's figure.
+    """
+    by_key = {g["key"]: g for g in gauges}
+    for limit in limits:
+        gauge = by_key.get(limit_key(limit))
+        precise = limit.get("percent_precise")
+        if not gauge or gauge.get("resetsAt") is None or not isinstance(precise, (int, float)):
+            continue
+        try:
+            resets = datetime.fromisoformat(limit["resets_at"]).timestamp()
+        except (KeyError, TypeError, ValueError):
+            continue
+        # /usage stamps resets to the minute.
+        if abs(resets - gauge["resetsAt"]) <= 90:
+            gauge["pct"] = precise
+    return gauges
+
+
+def drop_absent_session(gauges, has_session):
+    """Remove the idle-session stand-in on a plan with no 5-hour window.
+
+    /usage omits the session line both between sessions and on a plan without
+    one (verified Ultra). The endpoint tells them apart: on a 5-hour plan with no
+    window open it still lists the session limit, with is_active false.
+    """
+    if has_session:
+        return gauges
+    return [g for g in gauges if not (g["key"] == "session" and g.get("inactive"))]
+
+
 def read_gauges():
     return parse_usage(run(["claude", "-p", "/usage"], timeout=90))
 
@@ -239,9 +323,9 @@ def window_start(gauges, now=None):
     return (now - timedelta(seconds=WINDOW_SECONDS["week"])).date()
 
 
-def load_cache():
+def load_json(path):
     try:
-        with open(CACHE) as fh:
+        with open(path) as fh:
             return json.load(fh)
     except Exception:
         return {}
@@ -259,13 +343,28 @@ def save_cache(payload):
 
 
 def main():
-    cached = load_cache()
-    result = {"ts": time.time(), "stale": False, "errors": []}
+    cached = load_json(CACHE)
+    result = {"ts": time.time(), "stale": False, "errors": [], "account": login_account()}
+    # Whether the plan has a session window, as last seen for this login; until
+    # then, assume it does and keep the ring.
+    known_session_limit = (cached.get("sessionLimit", True)
+                           if cached.get("account") == result["account"] else True)
 
     try:
         result["gauges"] = read_gauges()
         fresh_gauges = result["gauges"]
+        try:
+            limits = read_precise()
+            apply_precise(result["gauges"], limits)
+            result["sessionLimit"] = (
+                any(limit_key(l) == "session" for l in limits)
+                or any(g["key"] == "session" and not g.get("inactive") for g in result["gauges"]))
+        except Exception as exc:
+            result["errors"].append("precise: %s" % exc)
+            result["sessionLimit"] = known_session_limit
+        result["gauges"] = drop_absent_session(result["gauges"], result["sessionLimit"])
     except Exception as exc:
+        result["sessionLimit"] = known_session_limit
         result["gauges"] = unexpired(cached.get("gauges", []), result["ts"])
         # Cached reset times may be days stale, which would scope the model mix
         # to a window that has since rolled over.

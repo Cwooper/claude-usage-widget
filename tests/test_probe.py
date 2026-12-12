@@ -323,6 +323,148 @@ class WindowStartTest(unittest.TestCase):
         self.assertEqual(probe.window_start(gauges, now), date(2026, 8, 10))
 
 
+class PreciseTest(unittest.TestCase):
+    NOW = datetime(2026, 8, 16, 23, 55, tzinfo=REYKJAVIK)
+
+    def gauges(self, text=USAGE_SAMPLE):
+        return probe.parse_usage(text, self.NOW)
+
+    @staticmethod
+    def limit(kind, precise, resets_at, model=None):
+        return {
+            "kind": kind,
+            "percent_precise": precise,
+            "resets_at": datetime.fromtimestamp(resets_at, ZoneInfo("UTC")).isoformat(),
+            "scope": {"model": {"id": None, "display_name": model}} if model else None,
+        }
+
+    def limits(self, gauges, session, week, fable, offset=0):
+        resets = {g["key"]: g["resetsAt"] + offset for g in gauges}
+        return [
+            self.limit("session", session, resets["session"]),
+            self.limit("weekly_all", week, resets["week"]),
+            self.limit("weekly_scoped", fable, resets["fable"], model="Fable"),
+        ]
+
+    def pcts(self, gauges):
+        return {g["key"]: g["pct"] for g in gauges}
+
+    def test_refines_every_gauge_to_tenths(self):
+        gauges = self.gauges()
+        probe.apply_precise(gauges, self.limits(gauges, 62.4, 78.1, 71.5))
+        self.assertEqual(self.pcts(gauges), {"session": 62.4, "week": 78.1, "fable": 71.5})
+
+    def test_matches_a_reset_usage_stamped_to_the_minute(self):
+        gauges = self.gauges()
+        probe.apply_precise(gauges, self.limits(gauges, 62.4, 78.1, 71.5, offset=37))
+        self.assertEqual(self.pcts(gauges)["week"], 78.1)
+
+    def test_keeps_usage_figures_for_a_window_that_rolled_over(self):
+        gauges = self.gauges()
+        probe.apply_precise(gauges, self.limits(gauges, 0.2, 0.1, 0.1, offset=7 * 86400))
+        self.assertEqual(self.pcts(gauges), {"session": 63, "week": 79, "fable": 72})
+
+    def test_leaves_an_inactive_session_idle(self):
+        gauges = self.gauges(weekly_only())
+        probe.apply_precise(gauges, [self.limit("session", 5.0, self.NOW.timestamp())])
+        self.assertEqual(self.pcts(gauges)["session"], 0)
+
+    def test_skips_unknown_and_malformed_limits(self):
+        gauges = self.gauges()
+        week = gauges[1]["resetsAt"]
+        probe.apply_precise(gauges, [
+            self.limit("monthly", 1.0, week),
+            self.limit("weekly_scoped", 1.0, week),
+            self.limit("weekly_all", None, week),
+            {"kind": "weekly_all", "percent_precise": 1.0, "resets_at": "soon"},
+        ])
+        self.assertEqual(self.pcts(gauges), {"session": 63, "week": 79, "fable": 72})
+
+
+class SessionLimitTest(unittest.TestCase):
+    """main() deciding whether the plan has a 5-hour window at all."""
+
+    NOW = PreciseTest.NOW
+    limit = staticmethod(PreciseTest.limit)
+
+    def setUp(self):
+        self.cache = Path(tempfile.mkdtemp()) / "claude-usage.json"
+        patch = unittest.mock.patch.multiple(
+            probe, CACHE=str(self.cache), read_models=lambda since: [])
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def keys(self, usage, limits, account="a"):
+        """Gauge keys from one probe run; `limits` None fails the endpoint call."""
+        def precise():
+            if limits is None:
+                raise RuntimeError("HTTP Error 500")
+            return limits
+        gauges = lambda: probe.parse_usage(usage, self.NOW)
+        with unittest.mock.patch.multiple(probe, read_gauges=gauges, read_precise=precise,
+                                          login_account=lambda: account), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            probe.main()
+        return [g["key"] for g in json.loads(buf.getvalue())["gauges"]]
+
+    def weekly_limits(self):
+        week = probe.parse_usage(weekly_only(), self.NOW)[1]["resetsAt"]
+        return [self.limit("weekly_all", 1.0, week),
+                self.limit("weekly_scoped", 1.0, week, model="Fable")]
+
+    def test_no_session_ring_on_a_plan_without_one(self):
+        self.assertEqual(self.keys(weekly_only(), self.weekly_limits()), ["week", "fable"])
+
+    def test_idle_session_ring_between_sessions(self):
+        # As the endpoint reports a 5-hour plan with no window open.
+        idle = {"kind": "session", "percent": 0, "resets_at": None, "is_active": False}
+        self.assertEqual(self.keys(weekly_only(), self.weekly_limits() + [idle]),
+                         ["session", "week", "fable"])
+
+    def test_endpoint_failure_keeps_the_last_answer(self):
+        self.keys(weekly_only(), self.weekly_limits())
+        self.assertEqual(self.keys(weekly_only(), None), ["week", "fable"])
+
+    def test_endpoint_failure_with_no_answer_yet_keeps_the_ring(self):
+        self.assertEqual(self.keys(weekly_only(), None), ["session", "week", "fable"])
+
+    def test_a_session_usage_reports_wins_over_the_endpoint(self):
+        self.assertEqual(self.keys(USAGE_SAMPLE, self.weekly_limits()), ["session", "week", "fable"])
+
+    def test_a_session_usage_reported_is_remembered(self):
+        self.keys(USAGE_SAMPLE, self.weekly_limits())
+        self.assertEqual(self.keys(weekly_only(), None), ["session", "week", "fable"])
+
+    def test_another_logins_answer_is_not_reused(self):
+        self.keys(weekly_only(), self.weekly_limits(), account="ultra")
+        self.assertEqual(self.keys(weekly_only(), None, account="max"),
+                         ["session", "week", "fable"])
+
+
+class ReadPreciseTest(unittest.TestCase):
+    def setUp(self):
+        creds = Path(tempfile.mkdtemp()) / "credentials.json"
+        creds.write_text(json.dumps({"claudeAiOauth": {
+            "accessToken": "t", "expiresAt": (time.time() + 3600) * 1000}}))
+        patch = unittest.mock.patch.object(probe, "CREDENTIALS", str(creds))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def read(self, body):
+        response = lambda req, timeout: io.BytesIO(json.dumps(body).encode())
+        with unittest.mock.patch.object(probe.urllib.request, "urlopen", response):
+            return probe.read_precise()
+
+    def test_rejects_a_response_without_the_weekly_limit(self):
+        for limits in (None, [], [{}], [{"kind": "session"}]):
+            with self.subTest(limits=limits), self.assertRaises(RuntimeError):
+                self.read({"limits": limits})
+
+    def test_returns_a_weekly_only_list(self):
+        limits = [{"kind": "weekly_all", "percent_precise": 1.0}]
+        self.assertEqual(self.read({"limits": limits}), limits)
+
+
 class FallbackTest(unittest.TestCase):
     """main()'s degraded path, which the cache file is the only record of."""
 
